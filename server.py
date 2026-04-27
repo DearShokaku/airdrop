@@ -10,7 +10,7 @@ import json
 import socket
 import urllib.parse
 import html
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from datetime import datetime
 
 
@@ -31,6 +31,133 @@ class FileShareHandler(SimpleHTTPRequestHandler):
         """自定义日志格式"""
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         print(f"[{timestamp}] {self.client_address[0]} - {format % args}")
+    
+    def _is_path_safe(self, base_dir, target_path):
+        """
+        检查目标路径是否在基础目录内，防止目录遍历攻击
+        
+        Args:
+            base_dir: 基础目录（允许访问的根目录）
+            target_path: 目标路径（需要验证的路径）
+        
+        Returns:
+            bool: 如果路径安全返回True，否则返回False
+        """
+        try:
+            # 规范化路径，解析所有的 .. 和 .
+            base_dir = os.path.abspath(base_dir)
+            target_path = os.path.abspath(target_path)
+            
+            # 确保目标路径以基础目录开头
+            # 使用 commonpath 检查公共路径，这是最安全的方法
+            common_path = os.path.commonpath([base_dir, target_path])
+            return common_path == base_dir
+        except Exception:
+            # 任何异常都视为不安全
+            return False
+    
+    def _safe_join_path(self, base_dir, user_path):
+        """
+        安全地拼接路径，防止目录遍历攻击
+        
+        Args:
+            base_dir: 基础目录（允许访问的根目录）
+            user_path: 用户提供的路径部分
+        
+        Returns:
+            tuple: (安全的绝对路径, 是否安全)
+                - 如果路径安全，返回 (绝对路径, True)
+                - 如果路径不安全，返回 (None, False)
+        """
+        try:
+            # 对用户路径进行URL解码
+            user_path = urllib.parse.unquote(user_path)
+            
+            # 规范化路径分隔符
+            user_path = user_path.replace('\\', '/')
+            
+            # 检查路径中是否包含危险的模式
+            # 这些模式可能被用于目录遍历攻击
+            dangerous_patterns = [
+                '..',           # 上级目录引用
+                '%2e%2e',       # URL编码的 ..
+                '%2E%2E',       # 大写的URL编码的 ..
+                '....',         # 多个点，可能被解析为 ..
+            ]
+            
+            # 检查原始路径和解码后的路径
+            for pattern in dangerous_patterns:
+                if pattern in user_path:
+                    self.log_message(f"检测到潜在的目录遍历攻击: {user_path}")
+                    return (None, False)
+            
+            # 拼接路径
+            # 使用 os.path.normpath 规范化路径，但不解析 ..
+            # 注意：我们需要手动确保路径安全
+            target_path = os.path.join(base_dir, user_path)
+            
+            # 使用规范化路径进行安全检查
+            # 这会解析所有的 .. 和 .
+            normalized_target = os.path.abspath(target_path)
+            normalized_base = os.path.abspath(base_dir)
+            
+            # 检查路径是否安全
+            if not self._is_path_safe(normalized_base, normalized_target):
+                self.log_message(f"路径安全检查失败: {user_path} -> {normalized_target}")
+                return (None, False)
+            
+            # 额外的安全检查：确保规范化后的路径确实以基础目录开头
+            # 这是双重保险
+            if not normalized_target.startswith(normalized_base + os.sep) and \
+               normalized_target != normalized_base:
+                self.log_message(f"路径前缀检查失败: {normalized_target} 不在 {normalized_base} 内")
+                return (None, False)
+            
+            return (normalized_target, True)
+            
+        except Exception as e:
+            self.log_message(f"路径处理错误: {e}")
+            return (None, False)
+    
+    def _sanitize_filename(self, filename):
+        """
+        净化文件名，移除或替换危险字符
+        
+        Args:
+            filename: 原始文件名
+        
+        Returns:
+            str: 净化后的安全文件名
+        """
+        try:
+            # URL解码
+            filename = urllib.parse.unquote(filename)
+            
+            # 移除路径分隔符
+            filename = filename.replace('/', '_')
+            filename = filename.replace('\\', '_')
+            
+            # 移除危险字符
+            dangerous_chars = ['..', ':', '*', '?', '"', '<', '>', '|', '\0']
+            for char in dangerous_chars:
+                filename = filename.replace(char, '_')
+            
+            # 移除控制字符
+            filename = ''.join(c for c in filename if c.isprintable() or c in (' ', '_', '-', '.'))
+            
+            # 确保文件名不为空
+            if not filename or filename.strip() == '':
+                filename = 'unnamed_file'
+            
+            # 确保文件名不以点开头（隐藏文件）
+            if filename.startswith('.'):
+                filename = '_' + filename
+            
+            return filename
+            
+        except Exception as e:
+            self.log_message(f"文件名净化错误: {e}")
+            return 'unnamed_file'
     
     def do_GET(self):
         """处理GET请求"""
@@ -54,10 +181,64 @@ class FileShareHandler(SimpleHTTPRequestHandler):
             return
         
         # 对于其他路径，尝试处理静态文件或目录
-        # 获取文件的实际路径
+        # 使用安全路径拼接，防止目录遍历攻击
         if path.startswith('/'):
             path = path[1:]
-        file_path = os.path.join(self.share_dir, path)
+        
+        # 安全地拼接路径
+        file_path, is_safe = self._safe_join_path(self.share_dir, path)
+        
+        if not is_safe:
+            # 路径不安全，记录日志并返回403禁止访问
+            self.log_message(f"拒绝访问不安全的路径: {path}")
+            self.send_response(403)
+            self.send_header('Content-type', 'text/html; charset=utf-8')
+            self.end_headers()
+            
+            forbidden_html = '''
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>403 - 禁止访问</title>
+                <style>
+                    body {
+                        font-family: Arial, sans-serif;
+                        background-color: #f5f5f5;
+                        display: flex;
+                        justify-content: center;
+                        align-items: center;
+                        height: 100vh;
+                        margin: 0;
+                    }
+                    .container {
+                        text-align: center;
+                        padding: 20px;
+                        background-color: white;
+                        border-radius: 8px;
+                        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+                    }
+                    h1 {
+                        color: #dc3545;
+                    }
+                    a {
+                        color: #007bff;
+                        text-decoration: none;
+                    }
+                </style>
+            </head>
+            <body>
+                <div class="container">
+                    <h1>403 - 禁止访问</h1>
+                    <p>您没有权限访问此资源</p>
+                    <a href="/">返回首页</a>
+                </div>
+            </body>
+            </html>
+            '''
+            self.wfile.write(forbidden_html.encode('utf-8'))
+            return
         
         # 检查文件/目录是否存在
         if os.path.exists(file_path):
@@ -147,8 +328,21 @@ class FileShareHandler(SimpleHTTPRequestHandler):
         """处理文件下载请求"""
         # 解析文件路径
         filename = path[len('/download/'):]
-        filename = urllib.parse.unquote(filename)
-        file_path = os.path.join(self.share_dir, filename)
+        
+        # 使用安全路径拼接，防止目录遍历攻击
+        file_path, is_safe = self._safe_join_path(self.share_dir, filename)
+        
+        if not is_safe:
+            # 路径不安全，记录日志并返回403禁止访问
+            self.log_message(f"拒绝访问不安全的下载路径: {filename}")
+            self.send_response(403)
+            self.send_header('Content-type', 'application/json; charset=utf-8')
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                'success': False, 
+                'message': '禁止访问此文件'
+            }).encode('utf-8'))
+            return
         
         # 检查文件是否存在
         if os.path.exists(file_path) and os.path.isfile(file_path):
@@ -194,6 +388,19 @@ class FileShareHandler(SimpleHTTPRequestHandler):
             # 获取Content-Length
             content_length = int(self.headers.get('Content-Length', 0))
             
+            # 限制上传文件大小，防止DoS攻击（例如限制为100MB）
+            max_upload_size = 100 * 1024 * 1024  # 100MB
+            if content_length > max_upload_size:
+                self.log_message(f"拒绝上传过大的文件: {content_length} bytes")
+                self.send_response(413)
+                self.send_header('Content-type', 'application/json; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    'success': False, 
+                    'message': f'文件过大，最大允许上传 {max_upload_size // (1024 * 1024)} MB'
+                }).encode('utf-8'))
+                return
+            
             # 读取请求体
             body = self.rfile.read(content_length)
             
@@ -210,11 +417,18 @@ class FileShareHandler(SimpleHTTPRequestHandler):
                         # 提取文件名
                         filename_start = filename_match + len(b'filename="')
                         filename_end = part.find(b'"', filename_start)
-                        filename = part[filename_start:filename_end].decode('utf-8')
+                        original_filename = part[filename_start:filename_end].decode('utf-8')
                         
                         # 跳过空文件名
-                        if not filename:
+                        if not original_filename:
                             continue
+                        
+                        # 净化文件名，防止目录遍历攻击
+                        safe_filename = self._sanitize_filename(original_filename)
+                        
+                        # 记录文件名变化（如果有）
+                        if safe_filename != original_filename:
+                            self.log_message(f"文件名已净化: {original_filename} -> {safe_filename}")
                         
                         # 查找内容开始位置
                         content_start = part.find(b'\r\n\r\n') + 4
@@ -224,24 +438,70 @@ class FileShareHandler(SimpleHTTPRequestHandler):
                         file_content = part[content_start:content_end]
                         
                         # 生成保存路径（避免重名）
-                        save_path = os.path.join(self.upload_dir, filename)
+                        # 首先安全地拼接路径
+                        save_path, is_safe = self._safe_join_path(self.upload_dir, safe_filename)
+                        
+                        if not is_safe:
+                            # 路径不安全，拒绝上传
+                            self.log_message(f"拒绝上传文件到不安全的路径: {safe_filename}")
+                            self.send_response(403)
+                            self.send_header('Content-type', 'application/json; charset=utf-8')
+                            self.end_headers()
+                            self.wfile.write(json.dumps({
+                                'success': False, 
+                                'message': '禁止上传到此路径'
+                            }).encode('utf-8'))
+                            return
+                        
+                        # 处理重名文件
+                        # 注意：我们需要重新处理，因为_safe_join_path已经规范化了路径
+                        base_save_path = save_path
                         counter = 1
                         while os.path.exists(save_path):
-                            name, ext = os.path.splitext(filename)
-                            save_path = os.path.join(self.upload_dir, f"{name}_{counter}{ext}")
+                            name, ext = os.path.splitext(safe_filename)
+                            new_filename = f"{name}_{counter}{ext}"
+                            save_path, is_safe = self._safe_join_path(self.upload_dir, new_filename)
+                            if not is_safe:
+                                # 理论上不应该发生，因为文件名已经被净化
+                                self.log_message(f"重名处理时路径安全检查失败: {new_filename}")
+                                self.send_response(500)
+                                self.send_header('Content-type', 'application/json; charset=utf-8')
+                                self.end_headers()
+                                self.wfile.write(json.dumps({
+                                    'success': False, 
+                                    'message': '文件名处理错误'
+                                }).encode('utf-8'))
+                                return
                             counter += 1
+                        
+                        # 最终安全检查：确保保存路径确实在上传目录内
+                        # 这是双重保险
+                        normalized_upload_dir = os.path.abspath(self.upload_dir)
+                        normalized_save_path = os.path.abspath(save_path)
+                        
+                        if not self._is_path_safe(normalized_upload_dir, normalized_save_path):
+                            self.log_message(f"最终路径安全检查失败: {normalized_save_path}")
+                            self.send_response(403)
+                            self.send_header('Content-type', 'application/json; charset=utf-8')
+                            self.end_headers()
+                            self.wfile.write(json.dumps({
+                                'success': False, 
+                                'message': '禁止上传到此路径'
+                            }).encode('utf-8'))
+                            return
                         
                         # 保存文件
                         with open(save_path, 'wb') as f:
                             f.write(file_content)
                         
-                        self.log_message(f"文件上传成功: {filename} -> {save_path}")
+                        self.log_message(f"文件上传成功: {original_filename} -> {save_path}")
                         
                         # 返回成功响应
                         response = {
                             'success': True,
-                            'message': f'文件上传成功: {filename}',
-                            'filename': filename
+                            'message': f'文件上传成功: {safe_filename}',
+                            'filename': safe_filename,
+                            'original_filename': original_filename
                         }
                         
                         self.send_response(200)
@@ -997,18 +1257,83 @@ class FileShareHandler(SimpleHTTPRequestHandler):
         return html_content
     
     def _get_local_ip(self):
-        """获取本机IP地址"""
-        try:
-            # 创建一个UDP套接字连接到外部服务器，以获取本机IP
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            # 连接到一个不存在的服务器，这样不会产生实际网络流量
-            s.connect(("8.8.8.8", 80))
-            ip_address = s.getsockname()[0]
-            s.close()
+        """获取本机IP地址（多种回退机制）"""
+        ip_address = get_local_ip()
+        return ip_address
+
+
+def get_local_ip():
+    """获取本机IP地址的独立函数（多种回退机制）
+    
+    策略优先级：
+    1. 尝试连接到外部服务器（如8.8.8.8）获取IP
+    2. 尝试UDP广播到局域网
+    3. 遍历所有网络接口获取非本地回环IP
+    4. 最后回退到localhost
+    """
+    # 策略1: 尝试连接到外部服务器
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # 设置超时，避免在无网络时阻塞
+        s.settimeout(2)
+        # 连接到一个公共DNS服务器，这样可以获取本机用于外网连接的IP
+        s.connect(("8.8.8.8", 80))
+        ip_address = s.getsockname()[0]
+        s.close()
+        # 确保不是本地回环地址
+        if ip_address != "127.0.0.1" and not ip_address.startswith("127."):
             return ip_address
+    except Exception:
+        pass
+    
+    # 策略2: 尝试UDP广播
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(2)
+        # 尝试连接到广播地址
+        s.connect(("255.255.255.255", 1))
+        ip_address = s.getsockname()[0]
+        s.close()
+        if ip_address != "127.0.0.1" and not ip_address.startswith("127."):
+            return ip_address
+    except Exception:
+        pass
+    
+    # 策略3: 遍历所有网络接口
+    try:
+        # 获取所有网络接口信息
+        # 注意：这是一个简化的实现，可能在某些系统上需要更复杂的处理
+        # 尝试获取主机名对应的所有IP
+        hostname = socket.gethostname()
+        try:
+            # 获取所有地址信息
+            addr_info = socket.getaddrinfo(hostname, None, socket.AF_INET)
+            ip_addresses = [addr[4][0] for addr in addr_info]
+            
+            # 筛选非本地回环地址
+            valid_ips = []
+            for ip in ip_addresses:
+                if ip != "127.0.0.1" and not ip.startswith("127."):
+                    valid_ips.append(ip)
+            
+            if valid_ips:
+                # 优先返回局域网地址（192.168.x.x, 10.x.x.x, 172.16-31.x.x）
+                for ip in valid_ips:
+                    if ip.startswith("192.168.") or ip.startswith("10."):
+                        return ip
+                for ip in valid_ips:
+                    parts = ip.split(".")
+                    if len(parts) == 4 and parts[0] == "172" and 16 <= int(parts[1]) <= 31:
+                        return ip
+                # 如果没有局域网地址，返回第一个有效IP
+                return valid_ips[0]
         except Exception:
-            # 如果失败，返回localhost
-            return "127.0.0.1"
+            pass
+    except Exception:
+        pass
+    
+    # 策略4: 最后回退到localhost
+    return "127.0.0.1"
 
 
 def main():
@@ -1036,19 +1361,12 @@ def main():
         os.makedirs(FileShareHandler.upload_dir)
         print(f"已创建上传目录: {FileShareHandler.upload_dir}")
     
-    # 获取本机IP地址
-    # 使用临时套接字获取
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip_address = s.getsockname()[0]
-        s.close()
-    except Exception:
-        ip_address = "127.0.0.1"
+    # 获取本机IP地址（使用多种回退机制）
+    ip_address = get_local_ip()
     
     # 启动服务器
     server_address = ('0.0.0.0', args.port)
-    httpd = HTTPServer(server_address, FileShareHandler)
+    httpd = ThreadingHTTPServer(server_address, FileShareHandler)
     
     print("=" * 50)
     print("局域网文件共享服务已启动!")
