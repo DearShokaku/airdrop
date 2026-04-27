@@ -101,16 +101,10 @@ class FileShareHandler(SimpleHTTPRequestHandler):
             normalized_target = os.path.abspath(target_path)
             normalized_base = os.path.abspath(base_dir)
             
-            # 检查路径是否安全
+            # 检查路径是否安全（使用 os.path.commonpath，这是最安全的方法）
+            # 可以防止类似 /data 和 /data_secret 被错误放行的问题
             if not self._is_path_safe(normalized_base, normalized_target):
                 self.log_message(f"路径安全检查失败: {user_path} -> {normalized_target}")
-                return (None, False)
-            
-            # 额外的安全检查：确保规范化后的路径确实以基础目录开头
-            # 这是双重保险
-            if not normalized_target.startswith(normalized_base + os.sep) and \
-               normalized_target != normalized_base:
-                self.log_message(f"路径前缀检查失败: {normalized_target} 不在 {normalized_base} 内")
                 return (None, False)
             
             return (normalized_target, True)
