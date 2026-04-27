@@ -10,7 +10,7 @@ import json
 import socket
 import urllib.parse
 import html
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from datetime import datetime
 
 
@@ -111,7 +111,9 @@ class FileShareHandler(SimpleHTTPRequestHandler):
             file_path = os.path.join(self.share_dir, filename)
             
             # 忽略隐藏文件和系统文件
-            if filename.startswith('.') or filename == 'uploads':
+            # 注意：不再忽略uploads目录，因为上传目录默认就是共享目录本身
+            # 如果用户手动设置了不同的上传目录，可以根据需要调整
+            if filename.startswith('.'):
                 continue
             
             if os.path.isfile(file_path):
@@ -175,7 +177,7 @@ class FileShareHandler(SimpleHTTPRequestHandler):
             self._handle_500()
     
     def _handle_upload(self):
-        """处理文件上传"""
+        """处理文件上传（带目录穿越防护）"""
         try:
             # 获取Content-Type
             content_type = self.headers.get('Content-Type', '')
@@ -193,6 +195,15 @@ class FileShareHandler(SimpleHTTPRequestHandler):
             
             # 获取Content-Length
             content_length = int(self.headers.get('Content-Length', 0))
+            
+            # 限制最大上传文件大小（默认100MB）
+            max_file_size = 100 * 1024 * 1024  # 100MB
+            if content_length > max_file_size:
+                self.send_response(413)
+                self.send_header('Content-type', 'application/json; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(json.dumps({'success': False, 'message': '文件过大，最大支持100MB'}).encode('utf-8'))
+                return
             
             # 读取请求体
             body = self.rfile.read(content_length)
@@ -216,6 +227,79 @@ class FileShareHandler(SimpleHTTPRequestHandler):
                         if not filename:
                             continue
                         
+                        # ========== 目录穿越防护开始 ==========
+                        # 防护1: 检查文件名是否包含路径分隔符
+                        if '/' in filename or '\\' in filename:
+                            self.log_message(f"拒绝上传包含路径分隔符的文件名: {filename}")
+                            self.send_response(400)
+                            self.send_header('Content-type', 'application/json; charset=utf-8')
+                            self.end_headers()
+                            self.wfile.write(json.dumps({'success': False, 'message': '无效的文件名'}).encode('utf-8'))
+                            return
+                        
+                        # 防护2: 检查文件名是否包含目录穿越序列
+                        if '..' in filename:
+                            self.log_message(f"拒绝上传包含目录穿越序列的文件名: {filename}")
+                            self.send_response(400)
+                            self.send_header('Content-type', 'application/json; charset=utf-8')
+                            self.end_headers()
+                            self.wfile.write(json.dumps({'success': False, 'message': '无效的文件名'}).encode('utf-8'))
+                            return
+                        
+                        # 防护3: 使用os.path.basename确保只获取文件名部分
+                        # 这会去除任何可能的路径前缀
+                        safe_filename = os.path.basename(filename)
+                        
+                        # 防护4: 再次检查安全文件名
+                        if not safe_filename or safe_filename != filename:
+                            self.log_message(f"文件名被规范化: {filename} -> {safe_filename}")
+                            # 如果文件名被改变了，说明原文件名包含路径信息
+                            # 可以选择拒绝或使用安全文件名
+                            # 这里选择使用安全文件名
+                        
+                        # 防护5: 检查是否为空文件名
+                        if not safe_filename:
+                            self.send_response(400)
+                            self.send_header('Content-type', 'application/json; charset=utf-8')
+                            self.end_headers()
+                            self.wfile.write(json.dumps({'success': False, 'message': '无效的文件名'}).encode('utf-8'))
+                            return
+                        
+                        # 防护6: 生成保存路径并规范化
+                        # 确保上传目录是绝对路径
+                        upload_dir_abs = os.path.abspath(self.upload_dir)
+                        
+                        # 生成初始保存路径
+                        save_path = os.path.join(upload_dir_abs, safe_filename)
+                        
+                        # 处理重名文件
+                        original_filename = safe_filename
+                        counter = 1
+                        while os.path.exists(save_path):
+                            name, ext = os.path.splitext(original_filename)
+                            safe_filename = f"{name}_{counter}{ext}"
+                            save_path = os.path.join(upload_dir_abs, safe_filename)
+                            counter += 1
+                        
+                        # 防护7: 最终路径规范化检查
+                        # 确保最终路径规范化后仍然在上传目录内
+                        save_path_abs = os.path.abspath(save_path)
+                        
+                        # 检查是否在上传目录内
+                        # 使用os.path.commonpath确保save_path_abs是以upload_dir_abs开头
+                        try:
+                            common_path = os.path.commonpath([save_path_abs, upload_dir_abs])
+                            if common_path != upload_dir_abs:
+                                raise ValueError("路径不在上传目录内")
+                        except ValueError:
+                            self.log_message(f"拒绝上传，路径不在上传目录内: {save_path_abs}")
+                            self.send_response(403)
+                            self.send_header('Content-type', 'application/json; charset=utf-8')
+                            self.end_headers()
+                            self.wfile.write(json.dumps({'success': False, 'message': '非法的文件路径'}).encode('utf-8'))
+                            return
+                        # ========== 目录穿越防护结束 ==========
+                        
                         # 查找内容开始位置
                         content_start = part.find(b'\r\n\r\n') + 4
                         content_end = part.rfind(b'\r\n')
@@ -223,25 +307,17 @@ class FileShareHandler(SimpleHTTPRequestHandler):
                         # 提取文件内容
                         file_content = part[content_start:content_end]
                         
-                        # 生成保存路径（避免重名）
-                        save_path = os.path.join(self.upload_dir, filename)
-                        counter = 1
-                        while os.path.exists(save_path):
-                            name, ext = os.path.splitext(filename)
-                            save_path = os.path.join(self.upload_dir, f"{name}_{counter}{ext}")
-                            counter += 1
-                        
                         # 保存文件
-                        with open(save_path, 'wb') as f:
+                        with open(save_path_abs, 'wb') as f:
                             f.write(file_content)
                         
-                        self.log_message(f"文件上传成功: {filename} -> {save_path}")
+                        self.log_message(f"文件上传成功: {filename} -> {save_path_abs}")
                         
                         # 返回成功响应
                         response = {
                             'success': True,
-                            'message': f'文件上传成功: {filename}',
-                            'filename': filename
+                            'message': f'文件上传成功: {safe_filename}',
+                            'filename': safe_filename
                         }
                         
                         self.send_response(200)
@@ -997,17 +1073,131 @@ class FileShareHandler(SimpleHTTPRequestHandler):
         return html_content
     
     def _get_local_ip(self):
-        """获取本机IP地址"""
+        """获取本机IP地址（带多种回退机制）"""
+        ip_addresses = []
+        
+        # 方法1: 尝试连接外网获取IP（最准确，但需要网络连接）
         try:
-            # 创建一个UDP套接字连接到外部服务器，以获取本机IP
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            # 连接到一个不存在的服务器，这样不会产生实际网络流量
-            s.connect(("8.8.8.8", 80))
-            ip_address = s.getsockname()[0]
+            # 使用多个常见的DNS服务器尝试
+            for dns_server in [("8.8.8.8", 80), ("1.1.1.1", 80), ("8.8.4.4", 80)]:
+                try:
+                    s.connect(dns_server)
+                    ip = s.getsockname()[0]
+                    if ip not in ip_addresses and not ip.startswith("127."):
+                        ip_addresses.append(ip)
+                    break
+                except:
+                    continue
             s.close()
-            return ip_address
-        except Exception:
-            # 如果失败，返回localhost
+        except:
+            pass
+        
+        # 方法2: 遍历本地网卡获取IP
+        try:
+            # 获取主机名
+            hostname = socket.gethostname()
+            # 获取所有IP地址
+            try:
+                addr_info = socket.getaddrinfo(hostname, None)
+                for info in addr_info:
+                    if info[0] == socket.AF_INET:  # IPv4
+                        ip = info[4][0]
+                        if ip not in ip_addresses and not ip.startswith("127."):
+                            ip_addresses.append(ip)
+            except:
+                pass
+        except:
+            pass
+        
+        # 方法3: 使用UDP广播方式
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            # 发送广播到多个地址
+            for broadcast_addr in [("255.255.255.255", 1), ("192.168.255.255", 1)]:
+                try:
+                    s.sendto(b"", broadcast_addr)
+                    ip = s.getsockname()[0]
+                    if ip not in ip_addresses and not ip.startswith("127."):
+                        ip_addresses.append(ip)
+                    break
+                except:
+                    continue
+            s.close()
+        except:
+            pass
+        
+        # 方法4: 尝试获取所有网络接口的IP（Windows和Unix兼容方式）
+        try:
+            # 使用socket枚举所有接口
+            import platform
+            system = platform.system()
+            
+            if system == "Windows":
+                # Windows特定方法
+                try:
+                    import ctypes
+                    # 简单的方法：使用socket.gethostbyname_ex
+                    try:
+                        _, _, ip_list = socket.gethostbyname_ex(socket.gethostname())
+                        for ip in ip_list:
+                            if ip not in ip_addresses and not ip.startswith("127."):
+                                ip_addresses.append(ip)
+                    except:
+                        pass
+                except:
+                    pass
+            else:
+                # Unix/Linux/Mac方法
+                try:
+                    import fcntl
+                    import struct
+                    
+                    # 获取所有接口
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    # 获取接口列表
+                    ifreq = struct.pack('256s', b'')
+                    try:
+                        # SIOCGIFCONF = 0x8912
+                        names = fcntl.ioctl(s.fileno(), 0x8912, ifreq)
+                        # 解析接口列表
+                        for i in range(0, len(names), 40):
+                            name = names[i:i+16].split(b'\x00', 1)[0].decode('utf-8', errors='ignore')
+                            # 跳过本地回环
+                            if name.startswith('lo'):
+                                continue
+                            # 获取IP地址
+                            try:
+                                # SIOCGIFADDR = 0x8915
+                                ifreq = struct.pack('256s', name.encode('utf-8')[:15])
+                                res = fcntl.ioctl(s.fileno(), 0x8915, ifreq)
+                                ip = socket.inet_ntoa(res[20:24])
+                                if ip not in ip_addresses and not ip.startswith("127."):
+                                    ip_addresses.append(ip)
+                            except:
+                                continue
+                    except:
+                        pass
+                    s.close()
+                except:
+                    pass
+        except:
+            pass
+        
+        # 过滤掉回环地址和无效地址
+        valid_ips = [ip for ip in ip_addresses if not ip.startswith("127.") and ip != "0.0.0.0"]
+        
+        # 优先返回局域网地址
+        lan_ips = [ip for ip in valid_ips if ip.startswith(("192.168.", "10.", "172."))]
+        
+        if lan_ips:
+            # 优先返回第一个局域网IP
+            return lan_ips[0]
+        elif valid_ips:
+            return valid_ips[0]
+        else:
+            # 所有方法都失败，返回localhost
             return "127.0.0.1"
 
 
@@ -1025,30 +1215,111 @@ def main():
     # 设置共享目录
     FileShareHandler.share_dir = os.path.abspath(args.directory)
     
-    # 设置上传目录
+    # 设置上传目录 - 默认直接上传到共享目录
     if args.upload_dir:
         FileShareHandler.upload_dir = os.path.abspath(args.upload_dir)
     else:
-        FileShareHandler.upload_dir = os.path.join(FileShareHandler.share_dir, 'uploads')
+        # 默认上传到共享目录本身，而不是子目录
+        FileShareHandler.upload_dir = FileShareHandler.share_dir
     
     # 确保上传目录存在
     if not os.path.exists(FileShareHandler.upload_dir):
         os.makedirs(FileShareHandler.upload_dir)
         print(f"已创建上传目录: {FileShareHandler.upload_dir}")
     
-    # 获取本机IP地址
-    # 使用临时套接字获取
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip_address = s.getsockname()[0]
-        s.close()
-    except Exception:
-        ip_address = "127.0.0.1"
+    # 获取本机IP地址 - 使用带多种回退机制的方法
+    # 创建临时handler实例来调用_get_local_ip方法
+    temp_handler = type('TempHandler', (), {
+        'share_dir': FileShareHandler.share_dir,
+        'upload_dir': FileShareHandler.upload_dir
+    })()
+    
+    # 直接复制_get_local_ip的逻辑，因为我们无法实例化FileShareHandler
+    def get_local_ip():
+        """获取本机IP地址（带多种回退机制）"""
+        ip_addresses = []
+        
+        # 方法1: 尝试连接外网获取IP
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            for dns_server in [("8.8.8.8", 80), ("1.1.1.1", 80), ("8.8.4.4", 80)]:
+                try:
+                    s.connect(dns_server)
+                    ip = s.getsockname()[0]
+                    if ip not in ip_addresses and not ip.startswith("127."):
+                        ip_addresses.append(ip)
+                    break
+                except:
+                    continue
+            s.close()
+        except:
+            pass
+        
+        # 方法2: 遍历本地网卡获取IP
+        try:
+            hostname = socket.gethostname()
+            try:
+                addr_info = socket.getaddrinfo(hostname, None)
+                for info in addr_info:
+                    if info[0] == socket.AF_INET:
+                        ip = info[4][0]
+                        if ip not in ip_addresses and not ip.startswith("127."):
+                            ip_addresses.append(ip)
+            except:
+                pass
+        except:
+            pass
+        
+        # 方法3: 使用UDP广播方式
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            for broadcast_addr in [("255.255.255.255", 1), ("192.168.255.255", 1)]:
+                try:
+                    s.sendto(b"", broadcast_addr)
+                    ip = s.getsockname()[0]
+                    if ip not in ip_addresses and not ip.startswith("127."):
+                        ip_addresses.append(ip)
+                    break
+                except:
+                    continue
+            s.close()
+        except:
+            pass
+        
+        # 方法4: Windows特定方法
+        try:
+            import platform
+            system = platform.system()
+            if system == "Windows":
+                try:
+                    _, _, ip_list = socket.gethostbyname_ex(socket.gethostname())
+                    for ip in ip_list:
+                        if ip not in ip_addresses and not ip.startswith("127."):
+                            ip_addresses.append(ip)
+                except:
+                    pass
+        except:
+            pass
+        
+        # 过滤掉回环地址和无效地址
+        valid_ips = [ip for ip in ip_addresses if not ip.startswith("127.") and ip != "0.0.0.0"]
+        
+        # 优先返回局域网地址
+        lan_ips = [ip for ip in valid_ips if ip.startswith(("192.168.", "10.", "172."))]
+        
+        if lan_ips:
+            return lan_ips[0]
+        elif valid_ips:
+            return valid_ips[0]
+        else:
+            return "127.0.0.1"
+    
+    ip_address = get_local_ip()
     
     # 启动服务器
     server_address = ('0.0.0.0', args.port)
-    httpd = HTTPServer(server_address, FileShareHandler)
+    httpd = ThreadingHTTPServer(server_address, FileShareHandler)
     
     print("=" * 50)
     print("局域网文件共享服务已启动!")
