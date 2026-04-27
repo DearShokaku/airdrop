@@ -32,6 +32,98 @@ class FileShareHandler(SimpleHTTPRequestHandler):
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         print(f"[{timestamp}] {self.client_address[0]} - {format % args}")
     
+    def _resolve_safe_path(self, base_dir, relative_path):
+        """
+        安全地解析文件路径，防止目录穿越攻击
+        
+        参数:
+            base_dir: 基础目录（必须是绝对路径）
+            relative_path: 相对路径（用户输入的路径）
+        
+        返回:
+            如果路径安全，返回绝对路径；否则返回 None
+        """
+        try:
+            # 1. URL解码路径
+            decoded_path = urllib.parse.unquote(relative_path)
+            
+            # 2. 检查是否包含路径分隔符（如果只期望文件名）
+            # 注意：这里我们允许路径分隔符，但会在后续验证
+            # 如果有多层目录的需求，可以保留这个检查
+            
+            # 3. 检查是否包含目录穿越序列
+            # 即使 os.path.normpath 会处理，这里提前检查可以快速拒绝
+            if '..' in decoded_path:
+                self.log_message(f"拒绝包含目录穿越序列的路径: {relative_path}")
+                return None
+            
+            # 4. 检查是否包含路径分隔符（Windows下）
+            if '\\' in decoded_path:
+                self.log_message(f"拒绝包含Windows路径分隔符的路径: {relative_path}")
+                return None
+            
+            # 5. 确保基础目录是绝对路径
+            base_dir_abs = os.path.abspath(base_dir)
+            
+            # 6. 拼接路径并规范化
+            # 使用 os.path.join 会自动处理路径分隔符
+            # 使用 os.path.normpath 规范化路径（但不会解析 ..）
+            # 注意：os.path.normpath 不会删除开头的 ..，所以我们需要额外处理
+            raw_path = os.path.join(base_dir_abs, decoded_path)
+            normalized_path = os.path.normpath(raw_path)
+            
+            # 7. 再次检查规范化后的路径是否包含目录穿越的结果
+            # 这是一个额外的安全检查
+            # 检查路径的每一部分是否不是 ..
+            path_parts = normalized_path.split(os.sep)
+            for part in path_parts:
+                if part == '..':
+                    self.log_message(f"路径规范化后仍包含目录穿越: {relative_path} -> {normalized_path}")
+                    return None
+            
+            # 8. 确保是绝对路径
+            if not os.path.isabs(normalized_path):
+                self.log_message(f"路径不是绝对路径: {normalized_path}")
+                return None
+            
+            # 9. 关键验证：使用 os.path.commonpath 确保路径在基础目录内
+            # 这是最严格的验证方法
+            try:
+                # 获取公共路径
+                # 注意：commonpath 要求所有路径都是绝对路径
+                common = os.path.commonpath([normalized_path, base_dir_abs])
+                
+                # 检查公共路径是否等于基础目录
+                # 这确保了 normalized_path 是以 base_dir_abs 开头的
+                if common != base_dir_abs:
+                    self.log_message(f"路径不在允许的目录内: {normalized_path} (允许目录: {base_dir_abs})")
+                    return None
+            except ValueError:
+                # 如果路径在不同的驱动器上（Windows），commonpath 会抛出 ValueError
+                self.log_message(f"路径在不同的驱动器上: {normalized_path}")
+                return None
+            
+            # 10. 额外安全检查：确保路径解析后不会通过符号链接跳出基础目录
+            # 注意：这是可选的，取决于是否允许跟随符号链接
+            # 如果不允许符号链接，可以启用以下代码
+            # try:
+            #     real_path = os.path.realpath(normalized_path)
+            #     real_base = os.path.realpath(base_dir_abs)
+            #     real_common = os.path.commonpath([real_path, real_base])
+            #     if real_common != real_base:
+            #         self.log_message(f"符号链接解析后路径跳出允许目录: {normalized_path}")
+            #         return None
+            # except Exception as e:
+            #     self.log_message(f"符号链接解析失败: {e}")
+            #     return None
+            
+            # 所有验证通过
+            return normalized_path
+            
+        except Exception as e:
+            self.log_error(f"路径解析错误: {e}")
+            return None
+    
     def do_GET(self):
         """处理GET请求"""
         # 解析路径
@@ -54,10 +146,67 @@ class FileShareHandler(SimpleHTTPRequestHandler):
             return
         
         # 对于其他路径，尝试处理静态文件或目录
-        # 获取文件的实际路径
+        # 使用安全路径验证防止目录穿越攻击
         if path.startswith('/'):
-            path = path[1:]
-        file_path = os.path.join(self.share_dir, path)
+            relative_path = path[1:]
+        else:
+            relative_path = path
+        
+        # 使用安全路径解析函数
+        file_path = self._resolve_safe_path(self.share_dir, relative_path)
+        
+        if file_path is None:
+            # 路径不安全，返回403禁止访问
+            self.log_message(f"拒绝不安全的路径访问: {path}")
+            self.send_response(403)
+            self.send_header('Content-type', 'text/html; charset=utf-8')
+            self.end_headers()
+            
+            # 返回403错误页面
+            error_html = '''
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>403 - 禁止访问</title>
+                <style>
+                    body {
+                        font-family: Arial, sans-serif;
+                        background-color: #f5f5f5;
+                        display: flex;
+                        justify-content: center;
+                        align-items: center;
+                        height: 100vh;
+                        margin: 0;
+                    }
+                    .container {
+                        text-align: center;
+                        padding: 20px;
+                        background-color: white;
+                        border-radius: 8px;
+                        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+                    }
+                    h1 {
+                        color: #dc3545;
+                    }
+                    a {
+                        color: #007bff;
+                        text-decoration: none;
+                    }
+                </style>
+            </head>
+            <body>
+                <div class="container">
+                    <h1>403 - 禁止访问</h1>
+                    <p>您没有权限访问此资源</p>
+                    <a href="/">返回首页</a>
+                </div>
+            </body>
+            </html>
+            '''
+            self.wfile.write(error_html.encode('utf-8'))
+            return
         
         # 检查文件/目录是否存在
         if os.path.exists(file_path):
@@ -146,11 +295,66 @@ class FileShareHandler(SimpleHTTPRequestHandler):
         self.wfile.write(json.dumps(response, ensure_ascii=False).encode('utf-8'))
     
     def _handle_download(self, path):
-        """处理文件下载请求"""
+        """处理文件下载请求（带目录穿越防护）"""
         # 解析文件路径
         filename = path[len('/download/'):]
-        filename = urllib.parse.unquote(filename)
-        file_path = os.path.join(self.share_dir, filename)
+        # 注意：_resolve_safe_path 内部会进行 URL 解码，所以这里不需要提前解码
+        
+        # 使用安全路径解析函数
+        file_path = self._resolve_safe_path(self.share_dir, filename)
+        
+        if file_path is None:
+            # 路径不安全，返回403禁止访问
+            self.log_message(f"拒绝不安全的下载路径: {path}")
+            self.send_response(403)
+            self.send_header('Content-type', 'text/html; charset=utf-8')
+            self.end_headers()
+            
+            # 返回403错误页面
+            error_html = '''
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>403 - 禁止访问</title>
+                <style>
+                    body {
+                        font-family: Arial, sans-serif;
+                        background-color: #f5f5f5;
+                        display: flex;
+                        justify-content: center;
+                        align-items: center;
+                        height: 100vh;
+                        margin: 0;
+                    }
+                    .container {
+                        text-align: center;
+                        padding: 20px;
+                        background-color: white;
+                        border-radius: 8px;
+                        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+                    }
+                    h1 {
+                        color: #dc3545;
+                    }
+                    a {
+                        color: #007bff;
+                        text-decoration: none;
+                    }
+                </style>
+            </head>
+            <body>
+                <div class="container">
+                    <h1>403 - 禁止访问</h1>
+                    <p>您没有权限访问此资源</p>
+                    <a href="/">返回首页</a>
+                </div>
+            </body>
+            </html>
+            '''
+            self.wfile.write(error_html.encode('utf-8'))
+            return
         
         # 检查文件是否存在
         if os.path.exists(file_path) and os.path.isfile(file_path):
